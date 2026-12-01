@@ -15,6 +15,7 @@
 
 import http.server
 import json
+import mimetypes
 import os
 import sys
 import threading
@@ -26,47 +27,147 @@ import urllib.parse
 NODES = {}
 LOCK = threading.Lock()
 
-# 预设任务模板
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CARD_GAME_DIR = os.path.join(REPO_ROOT, "card_game")
+FEEDBACK_RAW_DIR = os.path.join(CARD_GAME_DIR, "feedback", "raw")
+GAMES_JSONL = os.path.join(FEEDBACK_RAW_DIR, "games.jsonl")
+BAD_JSONL = os.path.join(FEEDBACK_RAW_DIR, "bad_cases.jsonl")
+
+
+def _read_jsonl_ids(path):
+    ids = set()
+    if not os.path.exists(path):
+        return ids
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and obj.get("id"):
+                    ids.add(obj["id"])
+            except Exception:
+                pass
+    return ids
+
+
+def get_feedback_stats():
+    with LOCK:
+        g_cnt = len(_read_jsonl_ids(GAMES_JSONL))
+        b_cnt = len(_read_jsonl_ids(BAD_JSONL))
+    return {"ok": True, "games": g_cnt, "bad_cases": b_cnt}
+
+
+def append_feedback(payload):
+    games = payload.get("games") or []
+    anns = payload.get("annotations") or []
+    if not isinstance(games, list) or not isinstance(anns, list):
+        raise ValueError("games and annotations must be lists")
+    with LOCK:
+        os.makedirs(FEEDBACK_RAW_DIR, exist_ok=True)
+        seen_g = _read_jsonl_ids(GAMES_JSONL)
+        seen_b = _read_jsonl_ids(BAD_JSONL)
+        added_g = 0
+        added_b = 0
+        if games:
+            with open(GAMES_JSONL, "a", encoding="utf-8") as f:
+                for g in games:
+                    if isinstance(g, dict) and g.get("id") and g["id"] not in seen_g:
+                        seen_g.add(g["id"])
+                        f.write(json.dumps(g, ensure_ascii=False) + "\n")
+                        added_g += 1
+        if anns:
+            with open(BAD_JSONL, "a", encoding="utf-8") as f:
+                for a in anns:
+                    if isinstance(a, dict) and a.get("id") and a["id"] not in seen_b:
+                        seen_b.add(a["id"])
+                        f.write(json.dumps(a, ensure_ascii=False) + "\n")
+                        added_b += 1
+    return {
+        "ok": True,
+        "added_games": added_g,
+        "added_bad_cases": added_b,
+        "total_games": len(seen_g),
+        "total_bad_cases": len(seen_b),
+    }
+
+
 # 预设任务模板（按游戏分类）
 GAMES = [
     {
         "id": "ddz",
         "name": "♠️ 斗地主",
         "icon": "♠️",
-        "desc": "自对弈强化学习 + 困难档蒙特卡洛蒸馏",
+        "desc": "自对弈强化学习 + 困难档蒙特卡洛蒸馏 + 实战错题闭环",
         "tasks": [
             {
                 "id": "ddz_supervise",
-                "name": "🔥 强化学习自对弈训练 (RL Supervise)",
+                "name": "🔥 强化学习自对弈训练 (RL Supervise V1)",
                 "desc": "重型自对弈强化学习，计算量大，专为 5090D 等专业显卡设计",
                 "recommended_device": "NVIDIA 5090D (CUDA 12.8+)",
                 "command": "python rl/supervise.py --device cuda --batch 4096 --actors 16"
             },
             {
+                "id": "ddz_supervise_v2",
+                "name": "🚀 V2 强化学习自对弈 (含叫牌+9手历史+过牌)",
+                "desc": "补齐叫牌分布、长历史记忆与过牌推理信号，输出 tanh 校准",
+                "recommended_device": "NVIDIA 5090D (CUDA 12.8+)",
+                "command": "python rl/supervise.py --v2 --device cuda --batch 4096 --actors 16 --out ckpt_v2"
+            },
+            {
+                "id": "ddz_gen_teacher",
+                "name": "🎲 AlphaZero 推演生成专家牌谱 (NN+搜索)",
+                "desc": "用当前模型+搜索+残局完全搜索生成高质量教师数据（含模拟叫牌）",
+                "recommended_device": "飞牛OS / 5090D / MBP",
+                "command": "node rl/gen_teacher.js teacher_v2/data_nas.bin 60 250 8 --model ddz_nn.bin --v2"
+            },
+            {
+                "id": "ddz_convert_feedback",
+                "name": "📥 转换实战回收牌谱与人工错题 (Feedback→Bin)",
+                "desc": "将客户端上报的 JSONL 牌谱与低能手标注转为 V2 错题与真实牌局教师包",
+                "recommended_device": "飞牛OS / 5090D / MBP",
+                "command": "node rl/convert_feedback.js --in feedback/raw --out feedback --v2 --ms 80 --model ddz_nn.bin"
+            },
+            {
+                "id": "ddz_distill_feedback",
+                "name": "🎯 错题纠错与实战蒸馏 (V2 + Bad Cases)",
+                "desc": "联合 V2 教师牌谱 + 实战回流样本 + 人工错题对比排序损失微调",
+                "recommended_device": "5090D (CUDA) / MBP (MPS)",
+                "command": "python rl/distill.py --v2 --data \"feedback/games_teacher_v2.bin,teacher_v2/*.bin\" --bad-cases feedback/bad_v2.bin --init rl/ckpt_v2/last.pt --out rl/ckpt_v2_distill --epochs 20 --bad-weight 1.5"
+            },
+            {
                 "id": "ddz_distill",
                 "name": "⚡ 模型微调/蒸馏 (Distill)",
-                "desc": "基于推演或公开数据进行监督学习，耗时短，优先推荐 MBP (MPS) 或 GPU",
+                "desc": "基于推演数据进行监督学习（自动兼容 V1/V2），优先推荐 MBP (MPS) 或 GPU",
                 "recommended_device": "Apple Silicon (MPS) / NVIDIA CUDA",
                 "command": "python rl/distill.py --data \"teacher/*.bin\" --epochs 20"
             },
             {
-                "id": "ddz_gen_teacher",
-                "name": "🎲 挂机推演生成专家牌谱 (ISMCTS)",
-                "desc": "利用多核 CPU 挂机模拟，自动生成高质量推演对局数据，极适合 NAS 常开挂机",
-                "recommended_device": "飞牛OS (CPU 多核)",
-                "command": "node rl/gen_teacher.js teacher/data_nas.bin 60 250 8"
+                "id": "ddz_eval",
+                "name": "📊 对局胜率快速评测 (Pure NN)",
+                "desc": "纯神经网络与困难档蒙特卡洛对打 100 局（各 50 副换位）",
+                "recommended_device": "任意设备",
+                "command": "node rl/eval_vs_hard.js 100 25 --model ddz_nn.bin --mode pure"
             },
             {
-                "id": "ddz_eval",
-                "name": "📊 对局胜率快速评测",
-                "desc": "当前模型与困难档蒙特卡洛对打 100 局，检验水平提升幅度",
+                "id": "ddz_eval_az",
+                "name": "🏆 AlphaZero 混合档胜率评测 (NN+搜索)",
+                "desc": "AlphaZero 融合模式（神经网络+推演+残局完全搜索）对困难档评测",
                 "recommended_device": "任意设备",
-                "command": "node rl/eval_vs_hard.js 100 25"
+                "command": "node rl/eval_vs_hard.js 100 25 --model ddz_nn.bin --mode az"
+            },
+            {
+                "id": "ddz_export_v2",
+                "name": "📦 导出 V2 微调模型并生效 (Export V2)",
+                "desc": "将 V2 纠错微调检查点导出为浏览器端 ddz_nn.bin",
+                "recommended_device": "5090D / MBP",
+                "command": "python rl/export.py rl/ckpt_v2_distill/last.pt ddz_nn.bin"
             },
             {
                 "id": "ddz_export",
-                "name": "🚀 导出最新模型并生效 (Export)",
-                "desc": "将最新检查点导出为浏览器端 ddz_nn.bin，完成 AI 棋力升级闭环",
+                "name": "📦 导出 V1 默认模型 (Export V1)",
+                "desc": "将 rl/ckpt/last.pt 导出为浏览器端 ddz_nn.bin",
                 "recommended_device": "5090D / MBP",
                 "command": "python rl/export.py rl/ckpt/last.pt ddz_nn.bin"
             }
@@ -133,10 +234,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         <p class="text-xs text-slate-400 mt-1">基于 Tailscale 虚拟专网 · 跨平台协同算力调度 (MBP / 飞牛OS / 5090D)</p>
       </div>
-      <div class="flex items-center gap-3 text-xs bg-slate-800/80 px-3.5 py-2 rounded-lg border border-slate-700">
+      <div class="flex flex-wrap items-center gap-3 text-xs bg-slate-800/80 px-3.5 py-2 rounded-lg border border-slate-700">
         <span>已连入节点: <strong id="node-count" class="text-emerald-400 text-sm font-mono">0</strong> 台</span>
         <span class="text-slate-500">|</span>
-        <span class="text-slate-400">调度器状态: <span class="text-emerald-400">运行中</span></span>
+        <span>实战牌谱: <strong id="fb-games" class="text-amber-300 font-mono">0</strong> 局 · 错题: <strong id="fb-bad" class="text-rose-300 font-mono">0</strong> 条</span>
+        <span class="text-slate-500">|</span>
+        <a href="/game/ddz.html" target="_blank" class="text-indigo-300 hover:text-indigo-200 underline">直接试玩/标错题</a>
       </div>
     </header>
 
@@ -200,7 +303,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const GAMES_DATA = """ + json.dumps(GAMES, ensure_ascii=False) + """;
     let selectedNodeId = null;
     let currentGameId = 'ddz';
-    let selectedTaskId = 'ddz_supervise';
+    let selectedTaskId = 'ddz_supervise_v2';
 
     function renderTabs() {
       const tabs = document.getElementById('game-tabs');
@@ -266,6 +369,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const data = await res.json();
         window.currentNodesData = data;
         updateUI();
+      } catch(e) {}
+      try {
+        const r2 = await fetch('/api/ddz/feedback/stats');
+        const s2 = await r2.json();
+        if (s2 && s2.ok) {
+          document.getElementById('fb-games').innerText = s2.games || 0;
+          document.getElementById('fb-bad').innerText = s2.bad_cases || 0;
+        }
       } catch(e) {}
     }
 
@@ -391,6 +502,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(self, code, obj):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self._cors()
+        self.end_headers()
+        self.wfile.write(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
     def do_HEAD(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -406,17 +534,45 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
         elif url.path == "/api/nodes":
             with LOCK:
                 now = time.time()
-                # 过滤掉 15 秒以上没心跳的离线节点
                 active_nodes = {}
                 for k, v in list(NODES.items()):
                     if now - v["last_seen"] <= 15:
                         active_nodes[k] = v
-                    else:
-                        pass
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self._send_json(200, active_nodes)
+        elif url.path == "/api/ddz/feedback/stats":
+            self._send_json(200, get_feedback_stats())
+        elif url.path == "/game" or url.path.startswith("/game/"):
+            if url.path == "/game":
+                self.send_response(302)
+                self.send_header("Location", "/game/ddz.html")
                 self.end_headers()
-                self.wfile.write(json.dumps(active_nodes, ensure_ascii=False).encode("utf-8"))
+                return
+            rel = urllib.parse.unquote(url.path[len("/game/"):]).lstrip("/") or "ddz.html"
+            if rel.startswith(("rl/", "rl_xiangqi/", "feedback/", "android/", "scripts/", "node_modules/", ".")):
+                self.send_response(403)
+                self.end_headers()
+                return
+            root_real = os.path.realpath(CARD_GAME_DIR)
+            target = os.path.realpath(os.path.join(root_real, rel))
+            if not target.startswith(root_real + os.sep) or not os.path.isfile(target):
+                self.send_response(404)
+                self.end_headers()
+                return
+            ctype, _ = mimetypes.guess_type(target)
+            if target.endswith(".bin"):
+                ctype = "application/octet-stream"
+            elif target.endswith(".webmanifest"):
+                ctype = "application/manifest+json; charset=utf-8"
+            elif target.endswith(".js"):
+                ctype = "application/javascript; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype or "application/octet-stream")
+            self._cors()
+            with open(target, "rb") as f:
+                raw = f.read()
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
         else:
             self.send_response(404)
             self.end_headers()
@@ -424,6 +580,9 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         length = int(self.headers.get("Content-Length", 0))
+        if length > 64 * 1024 * 1024:
+            self._send_json(413, {"ok": False, "error": "payload too large"})
+            return
         body = self.rfile.read(length).decode("utf-8")
         try:
             data = json.loads(body) if body else {}
@@ -448,14 +607,17 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                     "recent_logs": data.get("recent_logs", []),
                     "last_seen": time.time()
                 })
-                # 检查是否有等待下发的指令
                 pending_cmd = node.pop("pending_command", None)
                 NODES[node_id] = node
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"ok": True, "command": pending_cmd}).encode("utf-8"))
+            self._send_json(200, {"ok": True, "command": pending_cmd})
+
+        elif url.path == "/api/ddz/feedback":
+            try:
+                resp = append_feedback(data)
+                self._send_json(200, resp)
+            except Exception as e:
+                self._send_json(400, {"ok": False, "error": str(e)})
 
         elif url.path == "/api/dispatch":
             node_id = data.get("node_id")
@@ -470,10 +632,7 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     resp = {"ok": False, "error": "节点不在线"}
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(resp).encode("utf-8"))
+            self._send_json(200, resp)
 
         elif url.path == "/api/stop":
             node_id = data.get("node_id")
@@ -484,10 +643,7 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     resp = {"ok": False, "error": "节点不在线"}
 
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(resp).encode("utf-8"))
+            self._send_json(200, resp)
         else:
             self.send_response(404)
             self.end_headers()

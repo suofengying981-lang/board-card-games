@@ -5,7 +5,7 @@
   else root.DDZNN = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
-  const NR = 15, SDIM = 611, ADIM = 60;
+  const NR = 15, SDIM = 611, ADIM = 60, SDIM_V2 = 1064;
   const FULL = [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 1, 1];
 
   function f16(h) {
@@ -22,6 +22,9 @@
     if (magic !== 'DDZN') throw new Error('bad model file');
     const jl = dv.getUint32(4, true);
     const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 8, jl)));
+    const sdim = meta.sdim || SDIM;
+    const version = meta.version || (sdim === SDIM_V2 ? 2 : 1);
+    const useTanh = !!meta.tanh;
     let off = 8 + jl;
     const rd = (n) => {
       const out = new Float32Array(n);
@@ -31,16 +34,24 @@
     };
     const nets = meta.nets.map((layers) => {
       const L = layers.map((ly) => ({ in: ly.in, out: ly.out, W: rd(ly.in * ly.out), b: rd(ly.out) }));
-      // 第一层拆成状态部分 [out][SDIM] 与动作部分（转置成 [ADIM][out]）
+      // 第一层拆成状态部分 [out][sdim] 与动作部分（转置成 [ADIM][out]）
       const l0 = L[0], H = l0.out, X = l0.in;
-      const Ws = new Float32Array(H * SDIM), Wa = new Float32Array(ADIM * H);
+      const Ws = new Float32Array(H * sdim), Wa = new Float32Array(ADIM * H);
       for (let o = 0; o < H; o++) {
-        for (let i = 0; i < SDIM; i++) Ws[o * SDIM + i] = l0.W[o * X + i];
-        for (let a = 0; a < ADIM; a++) Wa[a * H + o] = l0.W[o * X + SDIM + a];
+        for (let i = 0; i < sdim; i++) Ws[o * sdim + i] = l0.W[o * X + i];
+        for (let a = 0; a < ADIM; a++) Wa[a * H + o] = l0.W[o * X + sdim + a];
       }
-      return { Ws, Wa, b0: l0.b, H, rest: L.slice(1, -1), out: L[L.length - 1] };
+      // 隐藏层预转置为 [in][out]，配合 ReLU 稀疏跳过加速推理
+      const rest = L.slice(1, -1).map((ly) => {
+        const WT = new Float32Array(ly.in * ly.out);
+        for (let o = 0; o < ly.out; o++) {
+          for (let i = 0; i < ly.in; i++) WT[i * ly.out + o] = ly.W[o * ly.in + i];
+        }
+        return { in: ly.in, out: ly.out, W: ly.W, WT, b: ly.b };
+      });
+      return { Ws, Wa, b0: l0.b, H, sdim, useTanh, rest, out: L[L.length - 1] };
     });
-    return { nets, step: meta.step || 0 };
+    return { nets, step: meta.step || 0, version, sdim, useTanh };
   }
 
   async function load(url) {
@@ -57,10 +68,7 @@
   const cardsTo15 = (cards) => { const a = new Array(NR).fill(0); for (const c of cards) a[c.rank - 3]++; return a; };
 
   /**
-   * 状态特征。参数：
-   *  hand15 自己手牌；played[3]（相对座位：0 地主 1 地主下家 2 地主上家）每人已打出的牌（长度 15）；
-   *  acts 最近动作（时间顺序，元素为 长度15 的牌数 或 null=不出）；counts[3] 各座位剩余张数（相对座位）；
-   *  bombs；bottom15 底牌；me 相对座位。
+   * V1 状态特征（611 维）。
    */
   function stateFeatures(hand15, played, acts, counts, bombs, bottom15, me) {
     const nxt = (me + 1) % 3, prv = (me + 2) % 3;
@@ -85,18 +93,44 @@
     return f;
   }
 
+  /**
+   * V2 状态特征（1064 维）：V1 + 额外6手历史 + 主动过牌追踪 + 叫分强度。
+   */
+  function stateFeaturesV2(hand15, played, acts, counts, bombs, bottom15, me, passedSingle, passedPair, bidLevel) {
+    const nxt = (me + 1) % 3, prv = (me + 2) % 3;
+    const f = new Uint8Array(SDIM_V2);
+    f.set(stateFeatures(hand15, played, acts, counts, bombs, bottom15, me), 0);
+    let o = SDIM;
+    for (let k = 3; k < 9; k++) {
+      const a = acts.length > k ? acts[acts.length - 1 - k] : null;
+      if (a) onehot(a, f, o);
+      o += 60;
+    }
+    for (const p of [me, nxt, prv]) {
+      const ps = passedSingle && passedSingle[p];
+      if (ps) for (let i = 0; i < NR; i++) f[o + i] = ps[i] ? 1 : 0;
+      o += NR;
+      const pp = passedPair && passedPair[p];
+      if (pp) for (let i = 0; i < NR; i++) f[o + i] = pp[i] ? 1 : 0;
+      o += NR;
+    }
+    const bl = Math.max(0, Math.min(2, (bidLevel || 2) - 1));
+    f[o + bl] = 1;
+    return f;
+  }
+
   /** 给每个候选动作打分。moves15: [长度15的牌数 或 null(不出)] */
   function scoreMoves(net, s, moves15) {
-    const H = net.H, n = moves15.length;
+    const H = net.H, n = moves15.length, sdim = net.sdim || s.length || SDIM;
     const base = new Float32Array(H);
     for (let o = 0; o < H; o++) {
       let acc = net.b0[o];
-      const row = o * SDIM;
-      for (let i = 0; i < SDIM; i++) if (s[i]) acc += net.Ws[row + i];
+      const row = o * sdim;
+      for (let i = 0; i < sdim; i++) if (s[i]) acc += net.Ws[row + i];
       base[o] = acc;
     }
     const q = new Float32Array(n);
-    let h = new Float32Array(H);
+    const h = new Float32Array(H);
     for (let k = 0; k < n; k++) {
       h.set(base);
       const m = moves15[k];
@@ -109,28 +143,26 @@
       for (let o = 0; o < H; o++) if (h[o] < 0) h[o] = 0;
       let cur = h;
       for (const ly of net.rest) {
-        const nx = new Float32Array(ly.out);
-        for (let o = 0; o < ly.out; o++) {
-          let acc = ly.b[o];
-          const row = o * ly.in;
-          for (let i = 0; i < ly.in; i++) acc += ly.W[row + i] * cur[i];
-          nx[o] = acc > 0 ? acc : 0;
+        const nx = new Float32Array(ly.b);
+        const WT = ly.WT, out = ly.out, inn = ly.in;
+        for (let i = 0; i < inn; i++) {
+          const v = cur[i];
+          if (v <= 0) continue;
+          const row = i * out;
+          for (let o = 0; o < out; o++) nx[o] += v * WT[row + o];
         }
+        for (let o = 0; o < out; o++) if (nx[o] < 0) nx[o] = 0;
         cur = nx;
       }
       const ol = net.out;
       let acc = ol.b[0];
       for (let i = 0; i < ol.in; i++) acc += ol.W[i] * cur[i];
-      q[k] = acc;
+      q[k] = net.useTanh ? Math.tanh(acc) : acc;
     }
     return q;
   }
 
-  /**
-   * 用网络为 ctx 里的玩家选牌（与 engine.js 的 ctx 约定一致，另需 ctx.history / ctx.bombs）。
-   * 返回候选出法对象（含 .cards）或 null（不出）。
-   */
-  function pick(model, ctx, DDZ, opts) {
+  function buildState(model, ctx, DDZ) {
     const L = ctx.landlord, p = ctx.me;
     const rel = (x) => (x - L + 3) % 3;
     const me = rel(p);
@@ -138,17 +170,60 @@
     for (let x = 0; x < 3; x++) { played[rel(x)] = to15(ctx.playedBy[x]); counts[rel(x)] = ctx.counts[x]; }
     const acts = (ctx.history || []).map((h) => (h.cards ? cardsTo15(h.cards) : null));
     const hand15 = cardsTo15(ctx.hand);
-    const s = stateFeatures(hand15, played, acts, counts, ctx.bombs || 0, cardsTo15(ctx.bottom || []), me);
+    const bottom15 = cardsTo15(ctx.bottom || []);
+    if ((model && model.version >= 2) || (model && model.sdim === SDIM_V2)) {
+      const passedS = [new Uint8Array(NR), new Uint8Array(NR), new Uint8Array(NR)];
+      const passedP = [new Uint8Array(NR), new Uint8Array(NR), new Uint8Array(NR)];
+      if (ctx.history && ctx.history.length && DDZ && DDZ.classify) {
+        let t = L, lastInfo = null, lastWho = -1, ps = 0;
+        for (let i = 0; i < ctx.history.length; i++) {
+          const h = ctx.history[i];
+          if (h.cards) {
+            lastInfo = DDZ.classify(h.cards);
+            lastWho = t;
+            ps = 0;
+          } else {
+            if (lastInfo) {
+              const rt = rel(t);
+              if (lastInfo.type === 'single') passedS[rt][lastInfo.main - 3] = 1;
+              else if (lastInfo.type === 'pair') passedP[rt][lastInfo.main - 3] = 1;
+            }
+            ps++;
+          }
+          if (ps === 2) { lastInfo = null; ps = 0; t = lastWho; }
+          else t = (t + 1) % 3;
+        }
+      }
+      return { s: stateFeaturesV2(hand15, played, acts, counts, ctx.bombs || 0, bottom15, me, passedS, passedP, ctx.bid || 2), me };
+    }
+    return { s: stateFeatures(hand15, played, acts, counts, ctx.bombs || 0, bottom15, me), me };
+  }
+
+  /** 对当前局面所有合法候选出法用神经网络打分，供搜索与选牌共用 */
+  function evalAll(model, ctx, DDZ) {
+    const { s, me } = buildState(model, ctx, DDZ);
     let cand = DDZ.genMoves(ctx.hand);
     if (ctx.last) cand = cand.filter((m) => DDZ.canBeat(m, ctx.last));
     const moves15 = cand.map((m) => cardsTo15(m.cards));
     const list = cand.slice();
     if (ctx.last) { list.push(null); moves15.push(null); }
-    if (!list.length) return null;
+    if (!list.length) return { list, q: new Float32Array(0), me };
+    const q = list.length === 1 ? new Float32Array([0]) : scoreMoves(model.nets[me], s, moves15);
+    return { list, q, me };
+  }
+
+  /**
+   * 用网络为 ctx 里的玩家选牌（与 engine.js 的 ctx 约定一致，另需 ctx.history / ctx.bombs）。
+   * 返回候选出法对象（含 .cards）或 null（不出）。
+   */
+  function pick(model, ctx, DDZ, opts) {
+    let cand = DDZ.genMoves(ctx.hand);
+    if (ctx.last) cand = cand.filter((m) => DDZ.canBeat(m, ctx.last));
     const finish = cand.find((m) => m.n === ctx.hand.length);
     if (finish) return finish;
+    const { list, q } = evalAll(model, ctx, DDZ);
+    if (!list.length) return null;
     if (list.length === 1) return list[0];
-    const q = scoreMoves(model.nets[me], s, moves15);
     let bi = 0;
     for (let i = 1; i < q.length; i++) if (q[i] > q[bi]) bi = i;
     if (opts) {
@@ -158,5 +233,5 @@
     return list[bi];
   }
 
-  return { parse, load, stateFeatures, scoreMoves, pick, to15, cardsTo15, SDIM, ADIM };
+  return { parse, load, stateFeatures, stateFeaturesV2, buildState, scoreMoves, evalAll, pick, to15, cardsTo15, SDIM, SDIM_V2, ADIM };
 });
