@@ -154,7 +154,7 @@ class NodeAgent:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Tailscale 训练节点 Agent")
-    parser.add_argument("--server", default="http://127.0.0.1:8080", help="控制台服务器地址 (如 http://100.x.x.x:8080)")
+    parser.add_argument("--server", "--manager", dest="server", default="http://127.0.0.1:8080", help="控制台服务器地址 (如 http://100.x.x.x:8080)")
     parser.add_argument("--name", default=None, help="节点友好名称 (默认自动获取主机名)")
     parser.add_argument("--id", default=None, help="节点唯一ID")
     args = parser.parse_args()

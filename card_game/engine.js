@@ -274,8 +274,20 @@
   }
 
   function without(hand, cards) {
-    const ids = new Set(cards.map((c) => c.id));
-    return hand.filter((c) => !ids.has(c.id));
+    if (cards.length === 1) {
+      const id = cards[0].id;
+      const out = [];
+      for (let i = 0; i < hand.length; i++) if (hand[i].id !== id) out.push(hand[i]);
+      return out;
+    }
+    const out = [];
+    for (let i = 0; i < hand.length; i++) {
+      const id = hand[i].id;
+      let rm = false;
+      for (let j = 0; j < cards.length; j++) if (cards[j].id === id) { rm = true; break; }
+      if (!rm) out.push(hand[i]);
+    }
+    return out;
   }
 
   // 主动出牌时的评分：越高越优先（出完后剩余手数越少越好，其次出小牌）
@@ -424,11 +436,104 @@
   }
 
 
-  // ---------- 蒙特卡洛推演（确定化采样 + 启发式快速对局） ----------
+  // ---------- 蒙特卡洛推演与残局博弈树搜索（AlphaZero 形态：纯搜索+神经网络引导，不写战术规则） ----------
 
-  /** 无信息的快速策略：与 aiPlay 相同，但不带记牌信息 */
-  function rolloutMove(hand, last, lastBy, me, landlord, counts, rnd) {
-    return aiPlay({ hand, last, lastBy, me, landlord, counts, level: 1 }, rnd);
+  /** 推演快速策略（传入已出的牌 played 以保留记牌信息） */
+  function rolloutMove(hand, last, lastBy, me, landlord, counts, rnd, played) {
+    return aiPlay({ hand, last, lastBy, me, landlord, counts, played, level: 1 }, rnd);
+  }
+
+  function ranksKey(hand) {
+    let s = '';
+    for (let i = 0; i < hand.length; i++) s += String.fromCharCode(65 + hand[i].rank);
+    return s;
+  }
+
+  /**
+   * 确定化残局完全博弈树搜索（团队 Minimax：地主最大化=1，两农民协同最小化=0）。
+   * 零人为战术规则，纯靠规则树推算必胜/必败；超出节点预算返回 null 并无缝退回快速推演。
+   */
+  function solveEndgame(hands, st, maxNodes) {
+    const hs = [sortHand(hands[0]), sortHand(hands[1]), sortHand(hands[2])];
+    const landlord = st.landlord;
+    const tt = new Map();
+    let nodes = 0;
+
+    function search(turn, last, lastBy, passes) {
+      if (++nodes > maxNodes) return null;
+      const h = hs[turn];
+      const n = h.length;
+      if (n === 0) return turn === landlord ? 1 : 0;
+
+      const free = !last || passes >= 2 || lastBy === turn;
+      const effLast = free ? null : last;
+      const key = turn + '|' + passes + '|' + (effLast ? effLast.type + effLast.main + ':' + effLast.n + '@' + lastBy : '-') + '|' +
+        ranksKey(hs[0]) + ',' + ranksKey(hs[1]) + ',' + ranksKey(hs[2]);
+      const hit = tt.get(key);
+      if (hit !== undefined) return hit;
+
+      const all = genMoves(h);
+      for (let i = 0; i < all.length; i++) {
+        const m = all[i];
+        if (m.n === n && (!effLast || canBeat(m, effLast))) {
+          const res = turn === landlord ? 1 : 0;
+          tt.set(key, res);
+          return res;
+        }
+      }
+
+      let cands;
+      if (!effLast) {
+        cands = all;
+        if (cands.length > 2) {
+          cands.sort((a, b) => turnsEstimate(without(h, a.cards)) - turnsEstimate(without(h, b.cards)) || b.n - a.n || b.main - a.main);
+        }
+      } else {
+        const beats = [];
+        for (let i = 0; i < all.length; i++) if (canBeat(all[i], effLast)) beats.push(all[i]);
+        if (beats.length > 1) {
+          beats.sort((a, b) => {
+            const ab = a.type === 'bomb' || a.type === 'rocket' ? 1 : 0;
+            const bb = b.type === 'bomb' || b.type === 'rocket' ? 1 : 0;
+            if (ab !== bb) return ab - bb;
+            return turnsEstimate(without(h, a.cards)) - turnsEstimate(without(h, b.cards)) || a.main - b.main;
+          });
+        }
+        const isTeammate = turn !== landlord && lastBy !== landlord;
+        cands = isTeammate ? [null].concat(beats) : beats.concat([null]);
+      }
+
+      const targetWin = turn === landlord ? 1 : 0;
+      const targetLose = 1 - targetWin;
+      let hasUnknown = false;
+
+      for (let i = 0; i < cands.length; i++) {
+        const mv = cands[i];
+        const saved = hs[turn];
+        let val;
+        if (mv) {
+          hs[turn] = without(saved, mv.cards);
+          val = hs[turn].length === 0 ? targetWin : search((turn + 1) % 3, mv, turn, 0);
+          hs[turn] = saved;
+        } else {
+          const np = passes + 1;
+          val = np >= 2 ? search(lastBy, null, -1, 0) : search((turn + 1) % 3, effLast, lastBy, np);
+        }
+        if (val === targetWin) {
+          tt.set(key, targetWin);
+          return targetWin;
+        }
+        if (val === null) hasUnknown = true;
+      }
+
+      if (!hasUnknown) {
+        tt.set(key, targetLose);
+        return targetLose;
+      }
+      return null;
+    }
+
+    return search(st.turn, st.last, st.lastBy, st.passes);
   }
 
   let synId = 100000;
@@ -491,6 +596,7 @@
   /** 从给定局面打到终局，返回赢家座位。first 为我方先出的 move（null=不要） */
   function playout(hands, st, rnd) {
     const hs = [hands[0], hands[1], hands[2]];
+    const pl = st.played ? st.played.slice() : null;
     let last = st.last, lastBy = st.lastBy, passes = st.passes, turn = st.turn;
     const landlord = st.landlord;
     let steps = 0;
@@ -502,10 +608,11 @@
       if (haveFirst) { mv = first; haveFirst = false; }
       else {
         const counts = [hs[0].length, hs[1].length, hs[2].length];
-        mv = rolloutMove(hs[p], last, lastBy, p, landlord, counts, rnd);
+        mv = rolloutMove(hs[p], last, lastBy, p, landlord, counts, rnd, pl);
       }
       if (mv) {
         hs[p] = without(hs[p], mv.cards);
+        if (pl) for (let i = 0; i < mv.cards.length; i++) pl[mv.cards[i].rank]++;
         last = mv; lastBy = p; passes = 0;
         if (hs[p].length === 0) return p;
         turn = (p + 1) % 3;
@@ -518,9 +625,14 @@
     return -1;
   }
 
+  const API = {
+    LABEL, SUITS, newDeck, shuffle, sortHand, groupByRank,
+    classify, canBeat, genMoves, hints, handStrength, aiBid, aiPlay, aiPlayMC, mcGen, bidGen, aiBidMC, bidWinRate, levelFromRate, unseenOf, rankCounts, couldBeat, contextOf, turnsEstimate, solveEndgame,
+  };
+
   /**
-   * 蒙特卡洛出牌决策（生成器：每隔一小段计算 yield 一次，便于界面保持流畅）。
-   * opt: {ms: 时间预算, worlds: 固定采样数(测试用), maxWorlds, cands: 候选数上限}
+   * 蒙特卡洛 / AlphaZero 混合出牌决策（生成器：每隔一小段计算 yield 一次，便于界面保持流畅）。
+   * opt: {ms: 时间预算, worlds: 固定采样数(测试用), maxWorlds, cands: 候选数上限, nn, nnLib, nnAlpha}
    * 返回 move 或 null（不要）。
    */
   function* mcGen(ctx, rnd, opt) {
@@ -555,48 +667,127 @@
       if (bomb) cands.push(bomb);
       cands.push(null); // 不要
     }
+
+    // AlphaZero 模式：用神经网络全量评估所有合法走法，把 NN 最看好的走法与启发式候选合并并生成胜率先验
+    let priors = null;
+    let qVals = null;
+    if (opt.nn && opt.nnLib && opt.nnLib.evalAll) {
+      const ev = opt.nnLib.evalAll(opt.nn, ctx, API);
+      if (ev && ev.list && ev.list.length) {
+        if (ev.list.length === 1) return ev.list[0];
+        const nnPairs = ev.list.map((m, i) => ({
+          m,
+          q: ev.q[i],
+          p: 0.5 + 0.5 * Math.tanh(ev.q[i]),
+        }));
+        const nnSorted = nnPairs.slice().sort((a, b) => b.q - a.q);
+        const merged = [];
+        const mPriors = [];
+        const mQs = [];
+        const addEntry = (m) => {
+          const dup = merged.some((c) => (c === null && m === null) || (c && m && sameCards(c.cards, m.cards)));
+          if (dup) return;
+          const found = nnPairs.find((x) => (x.m === null && m === null) || (x.m && m && sameCards(x.m.cards, m.cards)));
+          merged.push(m);
+          mPriors.push(found ? found.p : 0.5);
+          mQs.push(found ? found.q : 0);
+        };
+        for (let i = 0; i < Math.min(3, nnSorted.length); i++) addEntry(nnSorted[i].m);
+        for (let i = 0; i < cands.length; i++) {
+          if (merged.length < K + 2 || cands[i] === null || isBomb(cands[i])) addEntry(cands[i]);
+        }
+        cands = merged;
+        priors = mPriors;
+        qVals = mQs;
+      }
+    }
+
     // 额外要评估的出法（复盘时把玩家实际出的牌也放进来比较）
     if (opt.extra) {
       for (const x of opt.extra) {
         const dup = cands.some((c) => (c === null && x === null) || (c && x && sameCards(c.cards, x.cards)));
-        if (!dup) cands.push(x);
+        if (!dup) {
+          cands.push(x);
+          if (priors) { priors.push(0.5); qVals.push(0); }
+        }
       }
     }
     if (cands.length === 1) return cands[0];
 
     const u = unseenOf(ctx);
-    const prior = aiPlay(ctx, rnd); // 启发式首选：作为先验
+    const prior = aiPlay(ctx, rnd); // 启发式首选：无 NN 时作先验
     const nC = cands.length;
     const wins = new Array(nC).fill(0);
+    const exactWins = new Array(nC).fill(0);
+    const exactN = new Array(nC).fill(0);
     let nW = 0;
     const deadline = Date.now() + (opt.ms || 400);
     const maxW = opt.worlds || opt.maxWorlds || 400;
     let sliceStart = Date.now();
-    const st0 = { last: last, lastBy: ctx.lastBy, passes: 0, turn: me, landlord, first: null, hasFirst: true };
-    // passes：当前这一轮已有的连续“不要”数（由上层告知，缺省 0）
-    st0.passes = ctx.passes || 0;
+    const st0 = { last: last, lastBy: ctx.lastBy, passes: ctx.passes || 0, turn: me, landlord, first: null, hasFirst: true, played: ctx.played };
+    const tot0 = ctx.counts[0] + ctx.counts[1] + ctx.counts[2];
+    const tryExact = tot0 <= 12 || myCount <= 3;
+    const exactBudget = tot0 <= 12 ? 600 : 150;
+
     while (nW < maxW) {
       const hands = sampleWorld(ctx, u, rnd);
-      if (!hands) return prior;
+      if (!hands) return priors ? cands[priors.indexOf(Math.max.apply(null, priors))] : prior;
       for (let i = 0; i < nC; i++) {
-        const st = Object.assign({}, st0, { first: cands[i] });
-        const w = playout(hands, st, rnd);
-        const mineWin = me === landlord ? w === landlord : (w !== landlord && w >= 0);
-        if (mineWin) wins[i]++;
+        let mineWin = null;
+        if (tryExact) {
+          const hs = [hands[0].slice(), hands[1].slice(), hands[2].slice()];
+          const mv = cands[i];
+          let nextSt = null;
+          if (mv) {
+            hs[me] = without(hs[me], mv.cards);
+            if (hs[me].length === 0) mineWin = 1;
+            else nextSt = { turn: (me + 1) % 3, last: mv, lastBy: me, passes: 0, landlord };
+          } else {
+            const np = (ctx.passes || 0) + 1;
+            nextSt = np >= 2
+              ? { turn: ctx.lastBy, last: null, lastBy: -1, passes: 0, landlord }
+              : { turn: (me + 1) % 3, last: last, lastBy: ctx.lastBy, passes: np, landlord };
+          }
+          if (mineWin === null) {
+            const evRes = solveEndgame(hs, nextSt, exactBudget);
+            if (evRes !== null) mineWin = me === landlord ? (evRes === 1 ? 1 : 0) : (evRes === 0 ? 1 : 0);
+          }
+          if (mineWin !== null) {
+            exactWins[i] += mineWin;
+            exactN[i]++;
+          }
+        }
+        if (mineWin === null) {
+          const st = Object.assign({}, st0, { first: cands[i] });
+          const w = playout(hands, st, rnd);
+          mineWin = (me === landlord ? w === landlord : (w !== landlord && w >= 0)) ? 1 : 0;
+        }
+        wins[i] += mineWin;
       }
       nW++;
       const now = Date.now();
       if (!opt.worlds && now >= deadline && nW >= (opt.minWorlds || 8)) break;
       if (now - sliceStart > 10) { sliceStart = now; yield; }
     }
-    if (opt.out) { opt.out.cands = cands; opt.out.wins = wins.slice(); opt.out.n = nW; }
-    // 先验：启发式首选加半场胜利，防止小样本噪声推翻合理的常规出法
+    if (opt.out) {
+      opt.out.cands = cands;
+      opt.out.wins = wins.slice();
+      opt.out.n = nW;
+      if (qVals) opt.out.q = qVals.slice();
+      if (priors) opt.out.priors = priors.slice();
+    }
     const bonus = opt.prior === undefined ? 0.6 : opt.prior;
+    const nnAlpha = opt.nnAlpha === undefined ? 0.06 : opt.nnAlpha;
+    const invN = 1 / Math.max(1, nW);
     let bi = 0, bs = -Infinity;
     for (let i = 0; i < nC; i++) {
       const isPrior = (cands[i] === null && prior === null) || (cands[i] && prior && cands[i].cards === prior.cards) ||
         (cands[i] && prior && sameCards(cands[i].cards, prior.cards));
-      const sc = wins[i] + (isPrior ? bonus : 0);
+      const rMc = wins[i] * invN;
+      const exactBonus = (exactN[i] > 0 && exactWins[i] === exactN[i] && wins[i] === nW) ? 0.05 : 0;
+      let sc = rMc + exactBonus;
+      if (priors) sc += nnAlpha * priors[i];
+      else sc += isPrior ? bonus * invN : 0;
       if (sc > bs) { bs = sc; bi = i; }
     }
     return cands[bi];
@@ -665,8 +856,5 @@
     return r.value;
   }
 
-  return {
-    LABEL, SUITS, newDeck, shuffle, sortHand, groupByRank,
-    classify, canBeat, genMoves, hints, handStrength, aiBid, aiPlay, aiPlayMC, mcGen, bidGen, aiBidMC, bidWinRate, levelFromRate, unseenOf, rankCounts, couldBeat, contextOf, turnsEstimate,
-  };
+  return API;
 });

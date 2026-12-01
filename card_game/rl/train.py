@@ -19,17 +19,17 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-from env import ADIM, SDIM, XDIM, Game
+from env import ADIM, SDIM, SDIM_V2, Game
 from model import NumpyQ, QNet
 
 
-def actor(idx, models_state, queue, stop, eps, seed, nenv):
+def actor(idx, models_state, queue, stop, eps, seed, nenv, bid, version, sdim, use_tanh):
     """每个 actor 同时跑 nenv 局，把各局当前的决策合并成一批做网络推理（比一局一局算快得多）。"""
     torch.set_num_threads(1)
     rng = random.Random(seed + idx * 1009)
     nq = [NumpyQ() for _ in range(3)]
     ver = -1
-    games = [Game(random.Random(rng.random())) for _ in range(nenv)]
+    games = [Game(random.Random(rng.random()), bid=bid, version=version) for _ in range(nenv)]
     recs = [[[], [], []] for _ in range(nenv)]       # 每局每个座位：[(state, action)]
     pend = [None] * nenv                             # 每局当前待决策：(seat, 状态特征, 候选动作特征, 候选)
 
@@ -72,7 +72,7 @@ def actor(idx, models_state, queue, stop, eps, seed, nenv):
         v = models_state["ver"].item()
         if v != ver:
             for s in range(3):
-                nq[s].load(models_state["w"][s])
+                nq[s].load(models_state["w"][s], sdim=sdim, use_tanh=use_tanh)
             ver = v
         for seat in range(3):
             idxs = [i for i in range(nenv) if pend[i][0] == seat]
@@ -81,7 +81,24 @@ def actor(idx, models_state, queue, stop, eps, seed, nenv):
             qs = nq[seat].q_batch(np.stack([pend[i][1] for i in idxs]), [pend[i][2] for i in idxs])
             for i, q in zip(idxs, qs):
                 _, sf, A, ms = pend[i]
-                k = rng.randrange(len(ms)) if rng.random() < eps else int(np.argmax(q))
+                if rng.random() < eps:
+                    if rng.random() < 0.5 or len(ms) <= 2:
+                        k = rng.randrange(len(ms))
+                    else:
+                        # 一半探索采用按当前估值 softmax 采样，重点探索次优强动作而非纯瞎出
+                        z = (q - np.max(q)) / 0.25
+                        p = np.exp(np.clip(z, -20.0, 0.0))
+                        p /= p.sum()
+                        r = rng.random()
+                        c = 0.0
+                        k = len(ms) - 1
+                        for j, pj in enumerate(p):
+                            c += float(pj)
+                            if r <= c:
+                                k = j
+                                break
+                else:
+                    k = int(np.argmax(q))
                 recs[i][seat].append((sf, A[k]))
                 if games[i].step(ms[k]):
                     finish(i)
@@ -95,7 +112,7 @@ def main():
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--batch", type=int, default=2048)
     ap.add_argument("--lr", type=float, default=2e-4)
-    ap.add_argument("--eps", type=float, default=0.03)
+    ap.add_argument("--eps", type=float, default=0.04)
     ap.add_argument("--buffer", type=int, default=400000, help="每个座位的样本上限")
     ap.add_argument("--min-buffer", type=int, default=20000)
     ap.add_argument("--replay", type=float, default=4.0, help="每个新样本平均被训练几次")
@@ -105,16 +122,34 @@ def main():
     ap.add_argument("--max-minutes", type=float, default=0, help=">0 时到点自动停止")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--v2", action="store_true", help="启用 V2（9手历史+过牌追踪+模拟叫牌+tanh校准）")
+    ap.add_argument("--bid", action="store_true", help="启用模拟叫牌发牌（贴近实战地主分布）")
+    ap.add_argument("--tanh", action="store_true", help="输出经过 tanh 限制在 (-1,1)")
+    ap.add_argument("--loss", choices=["mse", "huber"], default="mse", help="回归损失函数")
     args = ap.parse_args()
+
     os.makedirs(args.out, exist_ok=True)
     dev = torch.device(args.device)
     torch.manual_seed(args.seed)
 
-    models = [QNet().to(dev) for _ in range(3)]
+    ck = None
+    last_pt = os.path.join(args.out, "last.pt")
+    if args.resume and os.path.exists(last_pt):
+        ck = torch.load(last_pt, map_location=dev)
+
+    version = 2 if (args.v2 or (ck and ck.get("version", 1) >= 2)) else 1
+    sdim = SDIM_V2 if version >= 2 else SDIM
+    xdim = sdim + ADIM
+    use_bid = bool(args.bid or version >= 2 or (ck and ck.get("bid", False)))
+    use_tanh = bool(args.tanh or version >= 2 or (ck and ck.get("tanh", False)))
+    loss_name = "huber" if (version >= 2 and args.loss == "mse") else args.loss
+
+    print(f"[*] 训练配置: v={version} sdim={sdim} bid={use_bid} tanh={use_tanh} loss={loss_name} device={args.device}", flush=True)
+
+    models = [QNet(sdim=sdim, use_tanh=use_tanh).to(dev) for _ in range(3)]
     opts = [torch.optim.RMSprop(m.parameters(), lr=args.lr, alpha=0.99, eps=1e-5) for m in models]
     step = 0
-    if args.resume and os.path.exists(os.path.join(args.out, "last.pt")):
-        ck = torch.load(os.path.join(args.out, "last.pt"), map_location=dev)
+    if ck is not None:
         for m, sd in zip(models, ck["models"]):
             m.load_state_dict(sd)
         for o, sd in zip(opts, ck["opts"]):
@@ -138,12 +173,19 @@ def main():
     ctx = mp.get_context("spawn")
     queue = ctx.Queue(maxsize=args.actors * 4)
     stop = ctx.Event()
-    procs = [ctx.Process(target=actor, args=(i, shared, queue, stop, args.eps, args.seed, args.envs), daemon=True) for i in range(args.actors)]
+    procs = [
+        ctx.Process(
+            target=actor,
+            args=(i, shared, queue, stop, args.eps, args.seed, args.envs, use_bid, version, sdim, use_tanh),
+            daemon=True,
+        )
+        for i in range(args.actors)
+    ]
     for p in procs:
         p.start()
 
     cap = args.buffer
-    bufX = [np.zeros((cap, XDIM), dtype=np.uint8) for _ in range(3)]
+    bufX = [np.zeros((cap, xdim), dtype=np.uint8) for _ in range(3)]
     bufY = [np.zeros(cap, dtype=np.float32) for _ in range(3)]
     size = [0, 0, 0]
     pos = [0, 0, 0]
@@ -155,6 +197,7 @@ def main():
     last_log = t0
     losses = [[], [], []]
     credit = 0.0
+    huber_fn = torch.nn.SmoothL1Loss(beta=0.5)
 
     def add(seat, X, y):
         n = len(X)
@@ -163,6 +206,9 @@ def main():
         bufY[seat][idx] = y
         pos[seat] = (pos[seat] + n) % cap
         size[seat] = min(cap, size[seat] + n)
+
+    def do_save(st):
+        save(models, opts, st, args.out, version=version, sdim=sdim, use_tanh=use_tanh, bid=use_bid)
 
     try:
         while True:
@@ -191,7 +237,7 @@ def main():
                     x = torch.from_numpy(bufX[s][idx]).to(dev).float()
                     y = torch.from_numpy(bufY[s][idx]).to(dev)
                     pred = models[s](x)
-                    loss = torch.mean((pred - y) ** 2)
+                    loss = huber_fn(pred, y) if loss_name == "huber" else torch.mean((pred - y) ** 2)
                     opts[s].zero_grad(set_to_none=True)
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(models[s].parameters(), 40.0)
@@ -201,7 +247,7 @@ def main():
                 if step % args.sync == 0:
                     publish()
                 if step % args.save_every == 0:
-                    save(models, opts, step, args.out)
+                    do_save(step)
             if min(size) < args.min_buffer:
                 credit = 0
             credit = min(credit, 50)
@@ -218,13 +264,21 @@ def main():
         print("收到中断，保存检查点…")
     finally:
         stop.set()
-        save(models, opts, step, args.out)
+        do_save(step)
         for p in procs:
             p.terminate()
 
 
-def save(models, opts, step, out):
-    ck = {"models": [m.state_dict() for m in models], "opts": [o.state_dict() for o in opts], "step": step}
+def save(models, opts, step, out, version=1, sdim=SDIM, use_tanh=False, bid=False):
+    ck = {
+        "models": [m.state_dict() for m in models],
+        "opts": [o.state_dict() for o in opts],
+        "step": step,
+        "version": version,
+        "sdim": sdim,
+        "tanh": use_tanh,
+        "bid": bid,
+    }
     tmp = os.path.join(out, "last.tmp")
     torch.save(ck, tmp)
     os.replace(tmp, os.path.join(out, "last.pt"))
