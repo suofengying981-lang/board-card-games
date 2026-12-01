@@ -129,19 +129,24 @@ python3 cluster/agent_node.py --manager http://100.72.67.60:18080 --name MBP-Loc
   ```
 - 模型导出后 `git push` 到仓库，手机 App 与网页版即可立即继承新训练出来的大师棋力！
 
-### 5.2 斗地主自对弈与蒸馏体系
-- **5090D 算力重型自对弈**：
+### 5.2 斗地主 V2 自对弈、实战牌谱回收与错题纠错闭环
+- **直接玩游戏并标错题**：
+  - 手机 APK 或浏览器打开 `card_game/ddz.html`（或直接访问调度中心自带地址 `http://100.72.67.60:18080/game/ddz.html`）。
+  - 每局打完自动永久存入本地 `IndexedDB`；结算页面可点 **「明牌复盘 / 标低能手」**，或从菜单打开 **「牌谱库与错题训练」** 查看三家全部明牌、步进回放，点选某步纠错并一键上传至飞牛 NAS（或本地导出 JSONL / `.bin`）。
+- **5090D 算力重型 V2 自对弈**：
   ```bash
   cd card_game
-  python rl/supervise.py --device cuda --batch 4096 --actors 16
+  python rl/supervise.py --v2 --device cuda --batch 4096 --actors 16 --out ckpt_v2
   ```
-- **飞牛OS NAS 24小时挂机推演（生成专家对局库）**：
+- **飞牛OS NAS 24小时挂机推演 & 实战反馈转换**：
   ```bash
   cd card_game
-  node rl/gen_teacher.js teacher/data_nas.bin 60 250 8
+  node rl/gen_teacher.js teacher_v2/data_nas.bin 60 250 8 --model ddz_nn.bin --v2
+  node rl/convert_feedback.js --in feedback/raw --out feedback --v2 --ms 80 --model ddz_nn.bin
   ```
-- **模型微调/蒸馏与导出**：
+- **联合蒸馏错题微调、评测与导出**：
   ```bash
-  python rl/distill.py --data "teacher/*.bin" --epochs 20
-  python rl/export.py rl/ckpt/last.pt card_game/ddz_nn.bin
+  python rl/distill.py --v2 --data "feedback/games_teacher_v2.bin,teacher_v2/*.bin" --bad-cases feedback/bad_v2.bin --init rl/ckpt_v2/last.pt --out rl/ckpt_v2_distill --epochs 20 --bad-weight 1.5
+  node rl/eval_vs_hard.js 100 25 --model ddz_nn.bin --mode az
+  python rl/export.py rl/ckpt_v2_distill/last.pt ddz_nn.bin
   ```

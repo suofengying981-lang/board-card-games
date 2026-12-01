@@ -11,7 +11,7 @@ import struct
 import numpy as np
 import torch
 
-from env import ADIM, SDIM
+from env import ADIM, SDIM, SDIM_V2
 
 
 def main():
@@ -20,7 +20,11 @@ def main():
     ap.add_argument("out", nargs="?", default="ddz_nn.bin")
     a = ap.parse_args()
     ck = torch.load(a.ckpt, map_location="cpu")
-    meta = {"sdim": SDIM, "adim": ADIM, "nets": [], "step": int(ck.get("step", 0))}
+    in0 = int(ck["models"][0]["layers.0.weight"].shape[1])
+    sdim = int(ck.get("sdim", in0 - ADIM))
+    ver = int(ck.get("version", 2 if sdim == SDIM_V2 else 1))
+    use_tanh = bool(ck.get("tanh", False))
+    meta = {"version": ver, "sdim": sdim, "adim": ADIM, "tanh": use_tanh, "nets": [], "step": int(ck.get("step", 0))}
     blobs = []
     for sd in ck["models"]:
         layers = []
@@ -42,7 +46,7 @@ def main():
         f.write(b"DDZN" + struct.pack("<I", len(js)) + js)
         for b in blobs:
             f.write(b)
-    print("已导出", a.out, sum(len(b) for b in blobs) / 1e6, "MB, step", meta["step"])
+    print("已导出", a.out, sum(len(b) for b in blobs) / 1e6, "MB, v", ver, "sdim", sdim, "tanh", use_tanh, "step", meta["step"])
 
 
 if __name__ == "__main__":
