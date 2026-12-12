@@ -371,18 +371,25 @@
   /** 给人类玩家的提示序列（按推荐度排序） */
   function hints(hand, last, ctx) {
     const all = genMoves(hand);
+    const finish = all.find((m) => m.n === hand.length && (!last || canBeat(m, last)));
+    let res;
     if (!last) {
       const cx = ctx ? contextOf(ctx) : null;
       const normal = all.filter((m) => m.type !== 'bomb' && m.type !== 'rocket');
       const bombs = all.filter((m) => m.type === 'bomb' || m.type === 'rocket');
       normal.sort((a, b) => leadScore(b, hand, cx) - leadScore(a, hand, cx));
-      return normal.concat(bombs);
+      res = normal.concat(bombs);
+    } else {
+      const beats = all.filter((m) => canBeat(m, last));
+      const normal = beats.filter((m) => m.type !== 'bomb' && m.type !== 'rocket').sort((a, b) => a.main - b.main);
+      const bombs = beats.filter((m) => m.type === 'bomb').sort((a, b) => a.main - b.main);
+      const rocket = beats.filter((m) => m.type === 'rocket');
+      res = normal.concat(bombs, rocket);
     }
-    const beats = all.filter((m) => canBeat(m, last));
-    const normal = beats.filter((m) => m.type !== 'bomb' && m.type !== 'rocket').sort((a, b) => a.main - b.main);
-    const bombs = beats.filter((m) => m.type === 'bomb').sort((a, b) => a.main - b.main);
-    const rocket = beats.filter((m) => m.type === 'rocket');
-    return normal.concat(bombs, rocket);
+    if (finish) {
+      res = [finish].concat(res.filter((m) => m !== finish));
+    }
+    return res;
   }
 
   /**
