@@ -13,10 +13,13 @@
 3. 网页实时查看执行中的终端日志与进度
 """
 
+import hmac
 import http.server
 import json
 import mimetypes
 import os
+import secrets
+import shlex
 import sys
 import threading
 import time
@@ -26,6 +29,8 @@ import urllib.parse
 # node_id -> { info, last_seen, pending_command }
 NODES = {}
 LOCK = threading.Lock()
+AUTH_TOKEN = ""
+ALLOWED_CORS_ORIGINS = set()
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CARD_GAME_DIR = os.path.join(REPO_ROOT, "card_game")
@@ -212,6 +217,13 @@ GAMES = [
     }
 ]
 
+# 任务白名单映射：服务端仅允许下发预设任务 ID，禁止客户端传入任意命令
+TASK_BY_ID = {
+    t["id"]: t
+    for g in GAMES
+    for t in g.get("tasks", [])
+}
+
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -240,8 +252,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <span>实战牌谱: <strong id="fb-games" class="text-amber-300 font-mono">0</strong> 局 · 错题: <strong id="fb-bad" class="text-rose-300 font-mono">0</strong> 条</span>
         <span class="text-slate-500">|</span>
         <a href="/game/ddz.html" target="_blank" class="text-indigo-300 hover:text-indigo-200 underline">直接试玩/标错题</a>
+        <span class="text-slate-500">|</span>
+        <button onclick="setAccessToken()" class="text-amber-300 hover:text-amber-200 underline">设置令牌</button>
       </div>
     </header>
+
+    <!-- Auth Hint -->
+    <div id="auth-banner" class="hidden bg-amber-950/60 border border-amber-600/60 text-amber-200 text-xs px-4 py-2.5 rounded-lg flex items-center justify-between gap-3">
+      <span>当前未通过鉴权（401）。请输入调度中心启动时打印的或环境变量 <code>CLUSTER_TOKEN</code> 设置的访问令牌。</span>
+      <button onclick="setAccessToken()" class="px-3 py-1 bg-amber-600 hover:bg-amber-500 text-white rounded">输入令牌</button>
+    </div>
 
     <!-- Node Grid -->
     <div>
@@ -301,16 +321,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <script>
     const GAMES_DATA = """ + json.dumps(GAMES, ensure_ascii=False) + """;
+    const TOKEN_KEY = 'cluster_token';
     let selectedNodeId = null;
     let currentGameId = 'ddz';
     let selectedTaskId = 'ddz_supervise_v2';
 
+    function getAuthHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      const t = (localStorage.getItem(TOKEN_KEY) || '').trim();
+      if (t) h['Authorization'] = 'Bearer ' + t;
+      return h;
+    }
+
+    function setAccessToken() {
+      const cur = localStorage.getItem(TOKEN_KEY) || '';
+      const next = prompt('请输入调度中心访问令牌（CLUSTER_TOKEN）：', cur);
+      if (next === null) return;
+      if (next.trim()) {
+        localStorage.setItem(TOKEN_KEY, next.trim());
+      } else {
+        localStorage.removeItem(TOKEN_KEY);
+      }
+      fetchNodes();
+    }
+
     function renderTabs() {
       const tabs = document.getElementById('game-tabs');
       tabs.innerHTML = GAMES_DATA.map(g => `
-        <button onclick="selectGame('${g.id}')"
+        <button onclick="selectGame('${escapeHtml(g.id)}')"
                 class="px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 ${g.id === currentGameId ? 'bg-indigo-600 text-white shadow-md' : 'bg-slate-700/50 text-slate-400 hover:bg-slate-700 hover:text-slate-200'}">
-          <span>${g.name}</span>
+          <span>${escapeHtml(g.name)}</span>
         </button>
       `).join('');
     }
@@ -334,13 +374,13 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const container = document.getElementById('task-presets');
       const tasks = getCurrentTasks();
       container.innerHTML = tasks.map(t => `
-        <div onclick="selectTask('${t.id}')" id="task-card-${t.id}"
+        <div onclick="selectTask('${escapeHtml(t.id)}')" id="task-card-${escapeHtml(t.id)}"
              class="cursor-pointer p-3 rounded-lg border transition-all ${t.id === selectedTaskId ? 'border-indigo-500 bg-indigo-950/40 text-white shadow' : 'border-slate-700 bg-slate-800/40 text-slate-300 hover:border-slate-500'}">
           <div class="flex items-center justify-between">
-            <span class="font-medium text-xs md:text-sm text-slate-100">${t.name}</span>
-            <span class="text-[10px] bg-slate-700/60 text-slate-300 px-2 py-0.5 rounded font-mono">${t.recommended_device}</span>
+            <span class="font-medium text-xs md:text-sm text-slate-100">${escapeHtml(t.name)}</span>
+            <span class="text-[10px] bg-slate-700/60 text-slate-300 px-2 py-0.5 rounded font-mono">${escapeHtml(t.recommended_device)}</span>
           </div>
-          <p class="text-[11px] text-slate-400 mt-1 line-clamp-1">${t.desc}</p>
+          <p class="text-[11px] text-slate-400 mt-1 line-clamp-1">${escapeHtml(t.desc)}</p>
         </div>
       `).join('');
       updateCmdPreview();
@@ -364,18 +404,28 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     async function fetchNodes() {
+      const banner = document.getElementById('auth-banner');
       try {
-        const res = await fetch('/api/nodes');
+        const res = await fetch('/api/nodes', { headers: getAuthHeaders() });
+        if (res.status === 401) {
+          banner.classList.remove('hidden');
+          window.currentNodesData = {};
+          updateUI();
+          return;
+        }
+        banner.classList.add('hidden');
         const data = await res.json();
         window.currentNodesData = data;
         updateUI();
       } catch(e) {}
       try {
-        const r2 = await fetch('/api/ddz/feedback/stats');
-        const s2 = await r2.json();
-        if (s2 && s2.ok) {
-          document.getElementById('fb-games').innerText = s2.games || 0;
-          document.getElementById('fb-bad').innerText = s2.bad_cases || 0;
+        const r2 = await fetch('/api/ddz/feedback/stats', { headers: getAuthHeaders() });
+        if (r2.ok) {
+          const s2 = await r2.json();
+          if (s2 && s2.ok) {
+            document.getElementById('fb-games').innerText = s2.games || 0;
+            document.getElementById('fb-bad').innerText = s2.bad_cases || 0;
+          }
         }
       } catch(e) {}
     }
@@ -394,32 +444,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         grid.innerHTML = `
           <div class="col-span-3 text-center py-8 text-slate-500 text-xs border border-dashed border-slate-700 rounded-xl">
             暂无终端节点在线。请在任意终端 (如 MBP 或飞牛OS) 运行：<br>
-            <code class="bg-slate-800 text-slate-300 px-2 py-1 rounded mt-2 inline-block font-mono">python cluster/agent_node.py --server http://&lt;当前机器IP&gt;:8080</code>
+            <code class="bg-slate-800 text-slate-300 px-2 py-1 rounded mt-2 inline-block font-mono">CLUSTER_TOKEN=&lt;令牌&gt; python cluster/agent_node.py --server http://&lt;当前机器IP&gt;:18080</code>
           </div>
         `;
       } else {
-        grid.innerHTML = nodeIds.map(nid => {
+        grid.innerHTML = '';
+        for (const nid of nodeIds) {
           const n = nodes[nid];
           const isSel = nid === selectedNodeId;
           const isRunning = n.status === 'running';
-          return `
-            <div onclick="selectNode('${nid}')" class="cursor-pointer p-4 rounded-xl border transition-all ${isSel ? 'border-indigo-500 bg-indigo-950/20 shadow-md ring-1 ring-indigo-500/40' : 'border-slate-700/80 bg-slate-800/40 hover:border-slate-500'}">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-sm text-white flex items-center gap-1.5">
-                  ${n.node_name}
-                </span>
-                <span class="text-[10px] px-2 py-0.5 rounded font-mono font-medium ${isRunning ? 'bg-amber-500/20 text-amber-400' : 'bg-emerald-500/20 text-emerald-400'}">
-                  ${isRunning ? '运行中' : '空闲'}
-                </span>
-              </div>
-              <p class="text-xs text-slate-400 mt-2 font-mono">${n.hardware.accelerator} · ${n.hardware.hardware_detail}</p>
-              <div class="mt-3 pt-2 border-t border-slate-700/50 flex items-center justify-between text-[11px] text-slate-400">
-                <span>任务: ${n.task ? n.task.name : '无'}</span>
-                <span class="text-slate-500">${Math.round(Date.now()/1000 - n.last_seen)}秒前活跃</span>
-              </div>
+          const hw = n.hardware || {};
+          const card = document.createElement('div');
+          card.className = `cursor-pointer p-4 rounded-xl border transition-all ${isSel ? 'border-indigo-500 bg-indigo-950/20 shadow-md ring-1 ring-indigo-500/40' : 'border-slate-700/80 bg-slate-800/40 hover:border-slate-500'}`;
+          card.addEventListener('click', () => selectNode(nid));
+          card.innerHTML = `
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-sm text-white flex items-center gap-1.5">${escapeHtml(String(n.node_name || nid))}</span>
+              <span class="text-[10px] px-2 py-0.5 rounded font-mono font-medium ${isRunning ? 'bg-amber-500/20 text-amber-400' : 'bg-emerald-500/20 text-emerald-400'}">
+                ${isRunning ? '运行中' : '空闲'}
+              </span>
+            </div>
+            <p class="text-xs text-slate-400 mt-2 font-mono">${escapeHtml(String(hw.accelerator || ''))} · ${escapeHtml(String(hw.hardware_detail || ''))}</p>
+            <div class="mt-3 pt-2 border-t border-slate-700/50 flex items-center justify-between text-[11px] text-slate-400">
+              <span>任务: ${escapeHtml(n.task && n.task.name ? String(n.task.name) : '无')}</span>
+              <span class="text-slate-500">${Math.round(Date.now()/1000 - (n.last_seen || 0))}秒前活跃</span>
             </div>
           `;
-        }).join('');
+          grid.appendChild(card);
+        }
       }
 
       // 更新选中提示与按钮
@@ -429,7 +481,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const btnDispatch = document.getElementById('btn-dispatch');
 
       if (cur) {
-        hint.innerText = `目标节点: ${cur.node_name} (${cur.hardware.accelerator})`;
+        const hw = cur.hardware || {};
+        hint.innerText = `目标节点: ${cur.node_name} (${hw.accelerator || ''})`;
         document.getElementById('log-node-title').innerText = cur.node_name;
         if (cur.status === 'running') {
           btnStop.classList.remove('hidden');
@@ -444,7 +497,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         // 更新日志
         if (cur.recent_logs && cur.recent_logs.length > 0) {
           const consoleEl = document.getElementById('log-console');
-          consoleEl.innerHTML = cur.recent_logs.map(l => `<div>${escapeHtml(l)}</div>`).join('');
+          consoleEl.innerHTML = cur.recent_logs.map(l => `<div>${escapeHtml(String(l))}</div>`).join('');
           consoleEl.scrollTop = consoleEl.scrollHeight;
         }
       } else {
@@ -454,7 +507,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     function escapeHtml(str) {
-      return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
     async function dispatchSelectedTask() {
@@ -465,30 +523,30 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const res = await fetch('/api/dispatch', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: getAuthHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({
           node_id: selectedNodeId,
-          task_name: task.name,
-          command_line: task.command
+          task_id: task.id
         })
       });
       const ret = await res.json();
-      if (ret.ok) {
+      if (res.ok && ret.ok) {
         alert('指令已成功下发至 ' + selectedNodeId + '！');
         fetchNodes();
       } else {
-        alert('下发失败: ' + ret.error);
+        alert('下发失败: ' + (ret.error || ('HTTP ' + res.status)));
       }
     }
 
     async function stopCurrentTask() {
       if (!selectedNodeId) return;
       if (!confirm('确定要强制终止该节点上的任务吗？')) return;
-      await fetch('/api/stop', {
+      const res = await fetch('/api/stop', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers: getAuthHeaders({'Content-Type': 'application/json'}),
         body: JSON.stringify({ node_id: selectedNodeId })
       });
+      if (!res.ok) alert('终止失败: HTTP ' + res.status);
       fetchNodes();
     }
 
@@ -501,11 +559,36 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>
 """
 
+BLOCKED_PREFIXES = ("rl/", "rl_xiangqi/", "feedback/", "android/", "scripts/", "node_modules/", ".")
+BLOCKED_SUFFIXES = (".keystore", ".jks", ".p12", ".pfx", ".pem", ".key", ".gradle", ".py", ".sh", ".log")
+BLOCKED_FILENAMES = {"CLAUDE.md", "package.json", "package-lock.json", "capacitor.config.json"}
+
+
 class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
     def _cors(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        origin = self.headers.get("Origin")
+        if origin and origin in ALLOWED_CORS_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Cluster-Token")
+
+    def _is_authorized(self):
+        if not AUTH_TOKEN:
+            return False
+        auth = self.headers.get("Authorization", "")
+        token = ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = self.headers.get("X-Cluster-Token", "").strip()
+        return bool(token) and hmac.compare_digest(token, AUTH_TOKEN)
+
+    def _require_auth(self):
+        if not self._is_authorized():
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
 
     def _send_json(self, code, obj):
         self.send_response(code)
@@ -532,6 +615,8 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(HTML_TEMPLATE.encode("utf-8"))
         elif url.path == "/api/nodes":
+            if not self._require_auth():
+                return
             with LOCK:
                 now = time.time()
                 active_nodes = {}
@@ -540,6 +625,8 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                         active_nodes[k] = v
                 self._send_json(200, active_nodes)
         elif url.path == "/api/ddz/feedback/stats":
+            if not self._require_auth():
+                return
             self._send_json(200, get_feedback_stats())
         elif url.path == "/game" or url.path.startswith("/game/"):
             if url.path == "/game":
@@ -548,7 +635,15 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             rel = urllib.parse.unquote(url.path[len("/game/"):]).lstrip("/") or "ddz.html"
-            if rel.startswith(("rl/", "rl_xiangqi/", "feedback/", "android/", "scripts/", "node_modules/", ".")):
+            parts = [p for p in rel.replace("\\", "/").split("/") if p]
+            base = os.path.basename(rel)
+            if (
+                rel.startswith(BLOCKED_PREFIXES)
+                or any(p.startswith(".") for p in parts)
+                or base in BLOCKED_FILENAMES
+                or base.lower().endswith(BLOCKED_SUFFIXES)
+                or base.lower().startswith(".env")
+            ):
                 self.send_response(403)
                 self.end_headers()
                 return
@@ -579,6 +674,12 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
+        if not url.path.startswith("/api/"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        if not self._require_auth():
+            return
         length = int(self.headers.get("Content-Length", 0))
         if length > 64 * 1024 * 1024:
             self._send_json(413, {"ok": False, "error": "payload too large"})
@@ -591,9 +692,8 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if url.path == "/api/heartbeat":
             node_id = data.get("node_id")
-            if not node_id:
-                self.send_response(400)
-                self.end_headers()
+            if not node_id or not isinstance(node_id, str):
+                self._send_json(400, {"ok": False, "error": "missing node_id"})
                 return
 
             with LOCK:
@@ -604,7 +704,7 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
                     "status": data.get("status", "idle"),
                     "hardware": data.get("hardware", {}),
                     "task": data.get("task"),
-                    "recent_logs": data.get("recent_logs", []),
+                    "recent_logs": data.get("recent_logs", [])[-200:],
                     "last_seen": time.time()
                 })
                 pending_cmd = node.pop("pending_command", None)
@@ -621,12 +721,19 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
 
         elif url.path == "/api/dispatch":
             node_id = data.get("node_id")
+            task_id = data.get("task_id")
+            task = TASK_BY_ID.get(task_id) if isinstance(task_id, str) else None
+            if not task:
+                self._send_json(400, {"ok": False, "error": "非法或不在白名单中的 task_id"})
+                return
+            argv = shlex.split(task["command"])
             with LOCK:
                 if node_id in NODES:
                     NODES[node_id]["pending_command"] = {
                         "action": "start",
-                        "task_name": data.get("task_name"),
-                        "command_line": data.get("command_line")
+                        "task_id": task_id,
+                        "task_name": task["name"],
+                        "command_argv": argv
                     }
                     resp = {"ok": True}
                 else:
@@ -652,21 +759,40 @@ class ClusterRequestHandler(http.server.BaseHTTPRequestHandler):
         # 禁用烦人的常规请求控制台刷屏日志
         return
 
-def run_server(port=8080):
-    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), ClusterRequestHandler)
+
+def run_server(host="127.0.0.1", port=8080, token="", cors_origins=None):
+    global AUTH_TOKEN, ALLOWED_CORS_ORIGINS
+    generated = False
+    if not token:
+        token = secrets.token_urlsafe(24)
+        generated = True
+    AUTH_TOKEN = token
+    ALLOWED_CORS_ORIGINS = set(o.strip() for o in (cors_origins or []) if o.strip())
+
+    server = http.server.ThreadingHTTPServer((host, port), ClusterRequestHandler)
     print("=" * 60)
-    print(f"  棋牌 AI 集群训练调度中心已启动！")
-    print(f"  本地访问:   http://127.0.0.1:{port}")
-    print(f"  Tailscale:  请使用此机器的 Tailscale IP，在任意设备浏览器打开")
+    print("  棋牌 AI 集群训练调度中心已启动！（已启用 Token 鉴权 + 任务白名单）")
+    print(f"  监听地址:   http://{host}:{port}")
+    if generated:
+        print(f"  本次随机令牌: {AUTH_TOKEN}")
+    else:
+        print("  访问令牌:   已从参数/环境变量 CLUSTER_TOKEN 加载")
+    if host == "0.0.0.0":
+        print("  [!] 警告: 当前监听在所有网卡 (0.0.0.0)，建议改用具体 Tailscale IP")
     print("=" * 60)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n服务器已停止。")
 
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="集群中央控制台")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址 (默认 127.0.0.1，跨设备访问请指定 Tailscale IP)")
     parser.add_argument("--port", type=int, default=8080, help="服务端口 (默认 8080)")
+    parser.add_argument("--token", default=os.environ.get("CLUSTER_TOKEN", ""), help="API 访问令牌（也可通过环境变量 CLUSTER_TOKEN 设置）")
+    parser.add_argument("--cors-origin", action="append", default=[], help="可选：允许的跨域来源 Origin（可重复传入）")
     args = parser.parse_args()
-    run_server(args.port)
+    run_server(args.host, args.port, args.token, args.cors_origin)
+

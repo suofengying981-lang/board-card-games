@@ -668,9 +668,10 @@
       '<div class="arch-row"><input class="arch-input" id="syncServerUrl" type="url" placeholder="如 http://<NAS_IP>:18080" value="' + escHtml(cfg.serverUrl) + '">' +
       '<button class="btn xs" type="button" data-act="saveSyncCfg">保存</button>' +
       '<button class="btn xs ghost" type="button" data-act="testSync">测试</button></div>' +
+      '<div class="arch-row"><input class="arch-input" id="syncToken" type="password" placeholder="访问令牌（CLUSTER_TOKEN，可选）" value="' + escHtml(cfg.token || '') + '"></div>' +
       '<label class="arch-chk"><input id="syncAutoChk" type="checkbox"' + (cfg.autoUpload ? ' checked' : '') + '> 每局结束后自动静默上传牌谱</label>' +
       '<div class="arch-row"><button class="btn xs primary" type="button" data-act="uploadFeedback">一键上传未同步牌谱与错题</button></div>' +
-      '<div class="dim-txt" style="margin-top:6px">提示：若使用 HTTPS 网页访问 HTTP NAS，部分浏览器会拦截跨协议上传；可直接用 Tailscale 访问 <code>http://NAS_IP:18080/game/ddz.html</code>、安卓 APK，或使用下方本地导出。</div></details>';
+      '<div class="dim-txt" style="margin-top:6px">提示：若使用 HTTPS 网页访问 HTTP NAS，部分浏览器会拦截跨协议上传；可直接用 Tailscale 访问 <code>http://&lt;NAS_IP&gt;:18080/game/ddz.html</code>、安卓 APK，或使用下方本地导出。</div></details>';
 
     html += '<div class="arch-box"><b>本地导出训练包</b><div class="arch-row">' +
       '<button class="btn xs" type="button" data-act="exportJsonl">导出全量 JSONL</button>' +
@@ -861,9 +862,11 @@
 
   function readSyncFromDom() {
     const inp = $('syncServerUrl');
+    const tok = $('syncToken');
     const chk = $('syncAutoChk');
     const cfg = window.DDZArchive.loadSyncCfg();
     if (inp) cfg.serverUrl = inp.value.trim();
+    if (tok) cfg.token = tok.value.trim();
     if (chk) cfg.autoUpload = !!chk.checked;
     window.DDZArchive.saveSyncCfg(cfg);
     return cfg;
@@ -936,7 +939,9 @@
       const cfg = readSyncFromDom();
       if (!cfg.serverUrl) { toast('请先输入服务器地址'); return; }
       try {
-        const res = await fetch(cfg.serverUrl.replace(/\/+$/, '') + '/api/ddz/feedback/stats');
+        const headers = {};
+        if (cfg.token) headers['Authorization'] = 'Bearer ' + cfg.token;
+        const res = await fetch(cfg.serverUrl.replace(/\/+$/, '') + '/api/ddz/feedback/stats', { headers });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const st = await res.json();
         toast('连接成功：服务器已有 ' + (st.games || 0) + ' 局 / ' + (st.bad_cases || 0) + ' 错题', 2400);

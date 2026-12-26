@@ -426,7 +426,7 @@
   }
 
   function loadSyncCfg() {
-    const def = { serverUrl: '', autoUpload: false };
+    const def = { serverUrl: '', token: '', autoUpload: false };
     try {
       const raw = JSON.parse(localStorage.getItem(SYNC_KEY) || '{}');
       if (raw && typeof raw === 'object') Object.assign(def, raw);
@@ -445,6 +445,8 @@
     const url = (serverUrl || '').trim().replace(/\/+$/, '');
     if (!url) throw new Error('请先填写训练服务器地址');
     const o = opts || {};
+    const cfg = loadSyncCfg();
+    const token = (o.token !== undefined ? o.token : cfg.token || '').trim();
     const allGames = await listGames();
     const allBads = await listBadCases();
     let games = o.onlyUnsynced ? allGames.filter((g) => !g.synced) : allGames;
@@ -467,9 +469,11 @@
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
     try {
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = 'Bearer ' + token;
       const res = await fetch(url + '/api/ddz/feedback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ games, annotations: bads }),
         signal: ctrl ? ctrl.signal : undefined,
       });

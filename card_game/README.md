@@ -21,7 +21,7 @@
 - 下载地址（固定）：`https://github.com/suofengying981-lang/card_game/releases/download/apk-latest/qipai.apk`
 - 手机上下载后允许「安装未知应用」即可安装；之后的新版本直接覆盖安装，游戏进度保留（所有版本使用同一把签名）。
 - 安卓 app 用 Capacitor 把网页打包进 APK，离线可玩。构建配置见 `.github/workflows/android.yml`，安卓工程在 `android/`。
-- 签名密钥 `android/app/qipai.keystore` 为个人自用，随仓库公开；不要用它发布到应用商店。
+- 签名密钥与密码保存在仓库 **GitHub Secrets** 中，不再随仓库公开；CI 构建时动态读取。
 
 ## 斗地主玩法
 

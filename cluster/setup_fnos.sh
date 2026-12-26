@@ -1,13 +1,33 @@
 #!/bin/bash
 set -e
 
-FNOS_IP="<NAS_IP>"
+FNOS_IP="${FNOS_IP:-}"
+CLUSTER_TOKEN="${CLUSTER_TOKEN:-}"
+PORT="${PORT:-18080}"
 REPO_URL="https://github.com/suofengying981-lang/board-card-games.git"
 INSTALL_DIR="$HOME/board-card-games"
 
+if [ -z "$FNOS_IP" ]; then
+    echo "[-] 请先设置 FNOS_IP（例如: FNOS_IP=<NAS_IP> CLUSTER_TOKEN=<TOKEN> bash setup_fnos.sh）"
+    exit 1
+fi
+
+if [ -z "$CLUSTER_TOKEN" ]; then
+    TOKEN_FILE="$HOME/.cluster_token"
+    if [ -f "$TOKEN_FILE" ]; then
+        CLUSTER_TOKEN="$(cat "$TOKEN_FILE")"
+    else
+        CLUSTER_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+        umask 077
+        printf '%s' "$CLUSTER_TOKEN" > "$TOKEN_FILE"
+        echo "[*] 已生成并保存访问令牌到: $TOKEN_FILE（权限 600）"
+    fi
+fi
+export CLUSTER_TOKEN
+
 echo "========================================================"
 echo "  [飞牛 OS] 调度中央控制台一键安装部署"
-echo "  本机 IP: $FNOS_IP"
+echo "  绑定地址: $FNOS_IP:$PORT"
 echo "========================================================"
 
 # 1. 检查 Python 3
@@ -33,13 +53,13 @@ cd "$INSTALL_DIR/cluster"
 pkill -f "cluster_manager.py" || true
 pkill -f "agent_node.py.*fnOS-NAS" || true
 
-# 4. 启动中央 Web 控制台（后台运行，日志存入 manager.log）
-echo "[*] 启动中央调度控制台 (Port 8080)..."
-nohup python3 cluster_manager.py --port 8080 > manager.log 2>&1 &
+# 4. 启动中央 Web 控制台（仅绑定指定网卡 IP，启用 Token 鉴权）
+echo "[*] 启动中央调度控制台 ($FNOS_IP:$PORT)..."
+nohup python3 cluster_manager.py --host "$FNOS_IP" --port "$PORT" > manager.log 2>&1 &
 
 # 5. 启动飞牛 OS 自身算力 Agent（可挂机跑推演生数据）
 echo "[*] 启动飞牛本地算力节点 Agent..."
-nohup python3 agent_node.py --server http://127.0.0.1:8080 --name "fnOS-NAS" > agent.log 2>&1 &
+nohup python3 agent_node.py --server "http://$FNOS_IP:$PORT" --name "fnOS-NAS" > agent.log 2>&1 &
 
 sleep 2
 
@@ -48,8 +68,8 @@ if ps aux | grep -v grep | grep -q "cluster_manager.py"; then
     echo ""
     echo "========================================================"
     echo "  [✓] 飞牛 OS 控制台部署成功！"
-    echo "  请在任意设备（MBP/手机）浏览器访问:"
-    echo "  👉 http://$FNOS_IP:8080"
+    echo "  访问地址: http://$FNOS_IP:$PORT"
+    echo "  提示: 请从 \$HOME/.cluster_token 获取访问令牌并在页面/Agent 中填入"
     echo "========================================================"
 else
     echo "[-] 启动失败，请检查 cluster/manager.log 日志内容"

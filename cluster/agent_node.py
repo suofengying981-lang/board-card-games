@@ -5,7 +5,7 @@
 
 功能：
 1. 定时向飞牛OS上的中央控制台汇报自身硬件状态与空闲算力 (CPU / GPU / 内存 / 当前任务)
-2. 接收控制台下发的训练/推演任务并异步执行
+2. 接收控制台下发的白名单训练/推演任务并异步执行（使用 Bearer Token 鉴权，禁用 shell=True）
 3. 实时上报训练日志与进度
 """
 
@@ -19,11 +19,15 @@ import threading
 import time
 import urllib.request
 
+ALLOWED_EXECUTABLES = {"python", "python3", "node"}
+
+
 class NodeAgent:
-    def __init__(self, node_id, node_name, server_url, poll_interval=3):
+    def __init__(self, node_id, node_name, server_url, token, poll_interval=3):
         self.node_id = node_id
         self.node_name = node_name
         self.server_url = server_url.rstrip("/")
+        self.token = token
         self.poll_interval = poll_interval
         self.current_process = None
         self.current_task = None
@@ -78,22 +82,28 @@ class NodeAgent:
         }
 
         try:
+            headers = {"Content-Type": "application/json"}
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
             req = urllib.request.Request(
                 f"{self.server_url}/api/heartbeat",
                 data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"}
+                headers=headers
             )
             with urllib.request.urlopen(req, timeout=4) as resp:
                 resp_data = json.loads(resp.read().decode("utf-8"))
                 cmd = resp_data.get("command")
                 if cmd:
                     self.handle_command(cmd)
-        except Exception as e:
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                print("[-] 鉴权失败 (401)：请检查 CLUSTER_TOKEN 是否与调度中心一致", file=sys.stderr)
+        except Exception:
             # 服务端暂时不可达时静默等待
             pass
 
     def handle_command(self, cmd_info):
-        """处理服务端下发的指令"""
+        """处理服务端下发的指令（仅接受白名单可执行文件组成的参数数组）"""
         action = cmd_info.get("action")
         if action == "stop":
             with self.lock:
@@ -103,21 +113,30 @@ class NodeAgent:
         elif action == "start":
             with self.lock:
                 if self.current_process and self.current_process.poll() is None:
-                    return # 已经在运行中
-                task_cmd = cmd_info.get("command_line")
+                    return  # 已经在运行中
+                argv = cmd_info.get("command_argv")
                 task_name = cmd_info.get("task_name", "未知任务")
-                self.current_task = {"name": task_name, "command": task_cmd, "start_time": time.time()}
-                self.task_log = [f"[Agent] 启动任务: {task_name}", f"[Agent] 命令行: {task_cmd}"]
-                threading.Thread(target=self._run_task, args=(task_cmd,), daemon=True).start()
+                if not isinstance(argv, list) or not argv or not all(isinstance(x, str) for x in argv):
+                    self.task_log.append("[Agent] 拒绝执行非法任务指令（缺少有效参数列表）")
+                    return
+                exe = os.path.basename(argv[0]).lower()
+                if exe not in ALLOWED_EXECUTABLES:
+                    self.task_log.append(f"[Agent] 拒绝执行不在白名单中的程序: {exe}")
+                    return
+                if exe in ("python", "python3"):
+                    argv = [sys.executable] + argv[1:]
+                self.current_task = {"name": task_name, "command": " ".join(argv), "start_time": time.time()}
+                self.task_log = [f"[Agent] 启动任务: {task_name}", f"[Agent] 参数: {argv}"]
+                threading.Thread(target=self._run_task, args=(argv,), daemon=True).start()
 
-    def _run_task(self, command_line):
-        """在后台异步执行任务并收集日志"""
+    def _run_task(self, argv):
+        """在后台异步执行任务并收集日志（禁用 shell=True）"""
         try:
             cwd = os.path.dirname(os.path.abspath(__file__))
             repo_root = os.path.dirname(cwd)
             proc = subprocess.Popen(
-                command_line,
-                shell=True,
+                argv,
+                shell=False,
                 cwd=os.path.join(repo_root, "card_game"),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -143,25 +162,30 @@ class NodeAgent:
                 self.task_log.append(f"[Agent] 执行异常: {str(e)}")
 
     def run(self):
-        print(f"==================================================")
-        print(f"  Tailscale 训练节点 Agent 已启动")
+        print("==================================================")
+        print("  Tailscale 训练节点 Agent 已启动")
         print(f"  节点名称: {self.node_name} ({self.node_id})")
         print(f"  中央控制台: {self.server_url}")
-        print(f"==================================================")
+        print("==================================================")
         while True:
             self.heartbeat()
             time.sleep(self.poll_interval)
 
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Tailscale 训练节点 Agent")
-    parser.add_argument("--server", "--manager", dest="server", default="http://127.0.0.1:8080", help="控制台服务器地址 (如 http://100.x.x.x:8080)")
+    parser.add_argument("--server", "--manager", dest="server", default="http://127.0.0.1:8080", help="控制台服务器地址 (如 http://<NAS_IP>:18080)")
     parser.add_argument("--name", default=None, help="节点友好名称 (默认自动获取主机名)")
     parser.add_argument("--id", default=None, help="节点唯一ID")
+    parser.add_argument("--token", default=os.environ.get("CLUSTER_TOKEN", ""), help="调度中心访问令牌（也可通过环境变量 CLUSTER_TOKEN 设置）")
     args = parser.parse_args()
+
+    if not args.token:
+        print("[-] 警告：未指定 --token 或环境变量 CLUSTER_TOKEN，请求将被启用鉴权的调度中心拒绝 (401)", file=sys.stderr)
 
     hostname = platform.node() or "unknown_node"
     node_name = args.name or hostname
     node_id = args.id or f"{hostname}_{os.getpid()}"
 
-    agent = NodeAgent(node_id, node_name, args.server)
+    agent = NodeAgent(node_id, node_name, args.server, args.token)
     agent.run()

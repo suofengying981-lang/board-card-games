@@ -1,9 +1,16 @@
 #!/bin/bash
 set -e
 
-FNOS_SERVER="http://<NAS_IP>:8080"
+FNOS_SERVER="${FNOS_SERVER:-}"
+CLUSTER_TOKEN="${CLUSTER_TOKEN:-}"
 REPO_URL="https://github.com/suofengying981-lang/board-card-games.git"
 INSTALL_DIR="$HOME/board-card-games"
+
+if [ -z "$FNOS_SERVER" ] || [ -z "$CLUSTER_TOKEN" ]; then
+    echo "[-] 请先设置 FNOS_SERVER 和 CLUSTER_TOKEN（例如: FNOS_SERVER=http://<NAS_IP>:18080 CLUSTER_TOKEN=<TOKEN> bash setup_mbp.sh）"
+    exit 1
+fi
+export CLUSTER_TOKEN
 
 echo "========================================================"
 echo "  [MacBook Pro] 计算节点 Agent 一键配置"
@@ -42,8 +49,8 @@ if ps aux | grep -v grep | grep -q "agent_node.py"; then
     echo ""
     echo "========================================================"
     echo "  [✓] MacBook Pro 算力节点已成功启动！"
-    echo "  正在向飞牛 OS ($FNOS_SERVER) 汇报 Apple Silicon MPS 算力"
-    echo "  打开浏览器查看: http://<NAS_IP>:8080"
+    echo "  正在向控制台 ($FNOS_SERVER) 汇报 Apple Silicon MPS 算力"
+    echo "  打开浏览器查看: $FNOS_SERVER"
     echo "========================================================"
 else
     echo "[-] 启动失败，请查看 agent_mbp.log 日志"

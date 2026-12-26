@@ -54,4 +54,4 @@
 
 ## 发布
 - APK 固定下载地址（每次推送自动更新）：https://github.com/suofengying981-lang/card_game/releases/download/apk-latest/qipai.apk
-- 安卓签名密钥随仓库公开（个人自用），不要用于应用商店。
+- 安卓签名密钥与密码已迁移至 GitHub Secrets（不再随仓库公开），CI 构建时临时解码使用。

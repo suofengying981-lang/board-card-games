@@ -41,14 +41,36 @@ jobs:
           node scripts/build-www.js
           npx cap sync android
 
+      - name: 准备签名密钥（来自 GitHub Secrets）
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "::error::缺少 Android 签名 Secrets（ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD）"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/qipai-release.keystore"
+
       - name: 构建已签名的 release APK
         working-directory: card_game/android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/qipai-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
           # versionCode 必须大于 card_game 原仓库历史上的 13，且只增不减。
           # 加 100 偏移量，避免新仓库 run_number 重新从 1 开始导致无法覆盖安装。
           OFFSET_VC=$((100 + GITHUB_RUN_NUMBER))
           ./gradlew assembleRelease --no-daemon -Pvc=${OFFSET_VC} -Pvn=1.0.${OFFSET_VC}
+
+      - name: 清理临时签名文件
+        if: always()
+        run: rm -f "$RUNNER_TEMP/qipai-release.keystore"
 
       - name: 整理文件名
         run: cp card_game/android/app/build/outputs/apk/release/app-release.apk qipai.apk

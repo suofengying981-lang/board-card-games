@@ -67,7 +67,7 @@
 ## 3. 🖥️ 多设备 AI 训练调度中心使用指南
 
 我们构建了基于 Tailscale 虚拟专网的轻量级集中调度中心，Web 界面地址：
-👉 **`http://<NAS_IP>:18080/`** （飞牛OS NAS 节点）
+👉 **`http://<NAS_IP>:18080/`** （飞牛OS NAS 节点，启动时需设置 `CLUSTER_TOKEN` 访问令牌）
 
 ### 3.1 调度中心功能布局
 1. **🌐 终端设备节点卡片**：
@@ -89,7 +89,8 @@
 
 ### 4.1 RTX 5090D 节点接入 (Windows PowerShell)
 ```powershell
-cd <LOCAL_REPO_PATH>
+cd <你的本地路径>\board-card-games
+$env:CLUSTER_TOKEN="<你的访问令牌>"
 python cluster/agent_node.py --manager http://<NAS_IP>:18080 --name RTX-5090D
 ```
 *(如果更新了代码，启动前可执行 `git pull origin main`)*
@@ -98,17 +99,21 @@ python cluster/agent_node.py --manager http://<NAS_IP>:18080 --name RTX-5090D
 - **调度服务端（后台保持）**：
   ```bash
   cd ~/board-card-games/cluster
-  nohup python3 cluster_manager.py --port 18080 > manager.log 2>&1 &
+  export CLUSTER_TOKEN="<你的访问令牌>"
+  # 如需跨设备访问，请显式指定 Tailscale 网卡 IP（默认仅监听 127.0.0.1）
+  nohup python3 cluster_manager.py --host <NAS_IP> --port 18080 > manager.log 2>&1 &
   ```
 - **NAS 本机计算 Agent（用于 CPU 挂机推演）**：
   ```bash
   cd ~/board-card-games
-  nohup python3 cluster/agent_node.py --manager http://127.0.0.1:18080 --name fnOS-NAS > node.log 2>&1 &
+  export CLUSTER_TOKEN="<你的访问令牌>"
+  nohup python3 cluster/agent_node.py --manager http://<NAS_IP>:18080 --name fnOS-NAS > node.log 2>&1 &
   ```
 
 ### 4.3 MacBook Pro 节点接入 (macOS Terminal)
 ```bash
 cd ~/board-card-games
+export CLUSTER_TOKEN="<你的访问令牌>"
 python3 cluster/agent_node.py --manager http://<NAS_IP>:18080 --name MBP-Local
 ```
 
@@ -132,7 +137,7 @@ python3 cluster/agent_node.py --manager http://<NAS_IP>:18080 --name MBP-Local
 ### 5.2 斗地主 V2 自对弈、实战牌谱回收与错题纠错闭环
 - **直接玩游戏并标错题**：
   - 手机 APK 或浏览器打开 `card_game/ddz.html`（或直接访问调度中心自带地址 `http://<NAS_IP>:18080/game/ddz.html`）。
-  - 每局打完自动永久存入本地 `IndexedDB`；结算页面可点 **「明牌复盘 / 标低能手」**，或从菜单打开 **「牌谱库与错题训练」** 查看三家全部明牌、步进回放，点选某步纠错并一键上传至飞牛 NAS（或本地导出 JSONL / `.bin`）。
+  - 每局打完自动永久存入本地 `IndexedDB`；结算页面可点 **「明牌复盘 / 标低能手」**，或从菜单打开 **「牌谱库与错题训练」** 查看三家全部明牌、步进回放，点选某步纠错并填入访问令牌后一键上传至飞牛 NAS（或本地导出 JSONL / `.bin`）。
 - **5090D 算力重型 V2 自对弈**：
   ```bash
   cd card_game

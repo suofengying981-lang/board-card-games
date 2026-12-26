@@ -42,3 +42,19 @@ Thumbs.db
 android/app/build/
 android/.gradle/
 android/local.properties
+card_game/android/app/build/
+card_game/android/.gradle/
+card_game/android/local.properties
+card_game/www/
+
+# Secrets & Keys
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.log
